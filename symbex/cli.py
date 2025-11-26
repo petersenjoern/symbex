@@ -13,12 +13,17 @@ from typing import TextIO, Iterable, Literal, Tuple
 
 from .lib import (
     code_for_node,
+    find_project_root,
     find_symbol_nodes,
     import_line_for_function,
+    project_files,
     read_file,
     type_summary,
+    walk_depth_first,
+    find_class_name_for_node,
 )
 
+MAX_DEPTH = 5
 
 @dataclasses.dataclass
 class Output:
@@ -26,6 +31,7 @@ class Output:
     output_identifier_line: str
     output_import_line: str
     snippet: str
+    dependency_hierarchy_line: str
 
 
 @click.command()
@@ -88,6 +94,11 @@ class Output:
     "--docstrings",
     is_flag=True,
     help="Show function and class signatures plus docstrings",
+)
+@click.option(
+    "--depth",
+    type=int,
+    help="Depth to search for and to return dependencies",
 )
 @click.option(
     "--count",
@@ -199,6 +210,7 @@ def cli(
     modules,
     sys_paths,
     docs,
+    depth,
     count,
     silent,
     function,
@@ -291,7 +303,8 @@ def cli(
         )
     if id_prefix is None:
         id_prefix = ""
-
+    if depth is None:
+        depth = 0
     if modules:
         module_dirs = []
         module_files = []
@@ -475,6 +488,20 @@ def cli(
         nonlocal num_matches
         for file in iterate_files():
             try:
+                # TODO: cache project_root_path and project_files_list for files in same project
+                # and move this logic out of the loop
+                project_root_path = find_project_root(file)
+                project_files_list = project_files(project_root_path, excludes)
+            except ValueError as ex:
+                if not silent:
+                    click.secho(
+                        f"# Could not find project root for {file}: {ex}",
+                        err=True,
+                        fg="yellow",
+                    )
+                continue
+
+            try:
                 code = read_file(file)
             except UnicodeDecodeError as ex:
                 if not silent:
@@ -533,9 +560,59 @@ def cli(
                     symbol_id = import_line
                     output_import_line = "# " + import_line
 
+                hierarchy_line = "# Dependency depth: 0"
                 yield Output(
-                    symbol_id, output_identifier_line, output_import_line, snippet
+                    symbol_id, output_identifier_line, output_import_line, snippet, hierarchy_line
                 )
+
+                # Handle --depth option for dependencies
+                if depth > 0:
+                    for dependency_code, dependency_node, current_depth in walk_depth_first(project_files_list, node, depth):
+                            dependency_class_name = find_class_name_for_node(dependency_node, dependency_code)
+                            dependency_snippet, dependency_line_no = code_for_node(
+                                dependency_code, dependency_node, dependency_class_name, signatures, docs
+                            )
+
+                            # Find the file path for this node
+                            node_name = getattr(dependency_node, "name", "unknown")
+                            dependency_path = None
+                            for file in project_files_list:
+                                try:
+                                    file_code = read_file(file)
+                                    if node_name in file_code:
+                                        dependency_path = file
+                                        break
+                                except (UnicodeDecodeError, SyntaxError):
+                                    continue
+
+                            if dependency_path is None:
+                                continue
+
+                            if pwd in dependency_path.resolve().parents:
+                                dependency_path = dependency_path.resolve().relative_to(pwd)
+                            else:
+                                dependency_path = dependency_path.resolve()
+
+                            dependency_identifier_line = None
+                            dependency_import_line = None
+                            dependency_symbol_id = None
+
+                            if not no_file:
+                                bits = ["# File:", dependency_path]
+                                bits.extend(["Line:", dependency_line_no])
+                                dependency_symbol_id = "{}:{}".format(dependency_path, dependency_line_no)
+                                dependency_identifier_line = " ".join(str(bit) for bit in bits)
+                                dependency_hierarchy_line = f"# Dependency depth: {current_depth}"
+
+                            # Depth > 0 to avoid yielding the original node again
+                            if current_depth > 0:
+                                yield Output(
+                                    dependency_symbol_id,
+                                    dependency_identifier_line,
+                                    dependency_import_line,
+                                    dependency_snippet,
+                                    dependency_hierarchy_line,
+                                )
 
     if sum(output_formats) == 0:
         seen_imports = set()
@@ -545,6 +622,8 @@ def cli(
             if item.output_import_line and item.output_import_line not in seen_imports:
                 click.echo(item.output_import_line)
                 seen_imports.add(item.output_import_line)
+            if item.dependency_hierarchy_line:
+                click.echo(item.dependency_hierarchy_line)
             click.echo(item.snippet)
             click.echo()
     else:
